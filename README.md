@@ -183,3 +183,7 @@ While disconnected nothing is sent, and the mic is off unless "Hey Juno" is swit
 - Accessibility lists thousands of rows that are scrolled out of view. Asking a table only for its visible rows, and skipping whatever lies outside its scroll area, took one reading from 1.5 s to 14 ms, and it found the rows on screen that it had missed before.
 - `AXUIElementSetMessagingTimeout` on an app covers only the app element. Set on the system-wide element it covers everything.
 - The pointer stays 5 points out of the exact corners of a screen, because a hot corner there would open Quick Note or Mission Control.
+
+## License
+
+[MIT](LICENSE)
