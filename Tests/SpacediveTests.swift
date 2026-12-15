@@ -316,6 +316,13 @@ import Testing
         #expect(Computer.findApp("no such app at all") == nil)
     }
 
+    @Test func thePointerKeepsUpWhenFramesAreDropped() {
+        /// What is left of the distance after a tenth of a second, at a given frame rate.
+        func left(fps: Double) -> Double { (0..<Int(fps / 10)).reduce(1.0) { rest, _ in rest * (1 - Overlay.catchUp(after: 1 / fps)) } }
+        #expect(left(fps: 60) < 0.03)
+        #expect(abs(left(fps: 60) - left(fps: 20)) < 0.01)
+    }
+
     @Test func captionKeepsTheLatestWords() {
         let text = (0..<200).map { "word\($0)" }.joined(separator: " ")
         let tail = Overlay.tail(text)
@@ -342,12 +349,18 @@ import Testing
 
 @Suite struct WakeWordTests {
     @Test func wakesOnlyWhenCalled() {
-        for call in ["Hey Juno", "hey juno YouTube kholo", "Juno open Safari", "so anyway hey Juno what is this", "Arre Juno suno"] {
-            #expect(WakeListener.isCall(call), "\(call)")
+        for call in ["Hey Juno", "hey juno YouTube kholo", "Juno open Safari", "so anyway hey Juno what is this", "Arre Juno suno", "Hey Juneau"] {
+            #expect(WakeListener.wordsAfterCall(in: call) != nil, "\(call)")
         }
-        for other in ["Hey you know what let us order food", "Are June mein chalte hain", "I read about Juno", "play some music", "hey", ""] {
-            #expect(!WakeListener.isCall(other), "\(other)")
+        for other in ["Hey you know what let us order food", "Are June mein chalte hain", "I read about Juno", "play some music", "hey", "", "Juneau is in Alaska", "Hi John", "Do you know", "Hey Juna", "Hey Junaid kal milte hain"] {
+            #expect(WakeListener.wordsAfterCall(in: other) == nil, "\(other)")
         }
+    }
+
+    /// The name alone gets a plain "Yes?", a request goes to Gemini as it was spoken.
+    @Test func tellsACallFromARequest() {
+        for only in ["Hey Juno", "hey juno hey juno", "Juno"] { #expect(WakeListener.wordsAfterCall(in: only) == [], "\(only)") }
+        #expect(WakeListener.wordsAfterCall(in: "Hey Juno YouTube kholo") == ["youtube", "kholo"])
     }
 }
 

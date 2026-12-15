@@ -18,6 +18,8 @@ final class Agent: ObservableObject {
     /// Mic off and replies as text, for typing instead of talking.
     @Published private(set) var quiet = false
     var isOnCall: Bool { phase == .ready || phase == .connecting }
+    /// No call, but set up for one: hung up, or the last one failed.
+    private var isWaiting: Bool { if case .failed = phase { return true } else { return phase == .disconnected } }
     /// The latest exchange.
     private var heardText = ""
     private var saidText = ""
@@ -74,6 +76,8 @@ final class Agent: ObservableObject {
     private var mouseMonitor: Any?
     /// Stands in for the mic's clock while it is off.
     private var quietTimer: Timer?
+    /// This call was started by saying the name.
+    private var wasCalled = false
     /// Typed while the connection wasn't up yet.
     private var typedText: String?
 
@@ -89,9 +93,9 @@ final class Agent: ObservableObject {
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                if self.phase == .disconnected { return self.waitForWakeWord() }
+                if self.isWaiting { return self.waitForWakeWord() }
                 guard self.phase == .ready || self.phase == .connecting else { return }
-                if !self.quiet { try? self.audio.start() }
+                if !self.quiet { self.startMic() }
                 self.connect()
             }
         }
@@ -105,20 +109,14 @@ final class Agent: ObservableObject {
         stop()
         announceReady = announce
         watchUser()
-        guard startMic() else { return }
+        startMic()
         stayAwake()
         failedAttempts = 0
         connect()
     }
 
-    private func startMic() -> Bool {
-        do {
-            try audio.start()
-            return true
-        } catch {
-            fail("Microphone problem: \(error.localizedDescription)")
-            return false
-        }
+    private func startMic() {
+        audio.start(for: .call) { [weak self] error in self?.fail("Microphone problem: \(error.localizedDescription)") }
     }
 
     /// Everything off, the mic included.
@@ -132,7 +130,12 @@ final class Agent: ObservableObject {
         wake.reset()
         gate = MicGate()
         pending = []
+        wasCalled = false
         introduceVoice = false
+        // The next call is a new conversation. What was open or said in this one may no longer hold.
+        resumeHandle = nil
+        history = []
+        (heardText, saidText) = ("", "")
         if let activity { ProcessInfo.processInfo.endActivity(activity) }
         activity = nil
         phase = .off
@@ -158,7 +161,7 @@ final class Agent: ObservableObject {
     }
 
     func wakeWordChanged() {
-        if phase == .disconnected {
+        if isWaiting {
             waitForWakeWord()
         } else if Settings.wakeWord, !wake.isUsable, !WakeListener.isDenied {
             WakeListener.askPermission {}
@@ -172,32 +175,37 @@ final class Agent: ObservableObject {
             audio.stop()
             if !WakeListener.isDenied {
                 WakeListener.askPermission { [weak self] in
-                    guard let self, self.phase == .disconnected, self.wake.isUsable else { return }
+                    guard let self, self.isWaiting, self.wake.isUsable else { return }
                     self.waitForWakeWord()
                 }
             }
             return
         }
-        do {
-            try audio.start()
-            stayAwake()
-        } catch {
-            log.error("wake word mic: \(error.localizedDescription, privacy: .public)")
+        stayAwake()
+        audio.start(for: .wakeWord) { [weak self] error in
+            self?.log.error("wake word mic: \(error.localizedDescription, privacy: .public)")
+            // Most likely another app or a device change got in the way.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+                guard let self, self.isWaiting else { return }
+                self.waitForWakeWord()
+            }
         }
     }
 
     /// The user said the name. The mic keeps running, and what they said goes out first.
     private func answer(_ spoken: [Data]) {
-        guard phase == .disconnected else { return }
+        guard isWaiting else { return }
         log.info("woken up")
         gate = wake.gate
         pending = [.send(spoken)]
         // Recognized only after the user went quiet, so no pause will follow from the mic.
         // The server needs to hear one, or it waits for the end of the sentence forever.
         if !gate.isOpen { pending += [.send([Data(count: 32000)]), .endStream] }
-        wake.reset()
+        wasCalled = true
         if Settings.voiceOutput { NSSound(named: "Pop")?.play() }
         watchUser()
+        // The one that heard the name listens on until this one is ready.
+        startMic()
         failedAttempts = 0
         connect()
     }
@@ -268,7 +276,7 @@ final class Agent: ObservableObject {
             beQuiet()
         } else {
             endQuiet()
-            guard startMic() else { return }
+            startMic()
         }
         voiceOutputChanged()
     }
@@ -354,6 +362,7 @@ final class Agent: ObservableObject {
     private func fail(_ message: String) {
         stop()
         phase = .failed(message)
+        waitForWakeWord()
         overlay.showCaption(message, for: 10)
     }
 
@@ -415,6 +424,13 @@ final class Agent: ObservableObject {
                 introduceVoice = false
                 client?.sendText("(The user just picked this voice for you. Say one short sentence so they can hear it, in the language you have been speaking.)")
             }
+            if wasCalled, !wake.heardMore, Date().timeIntervalSince(lastSpeechAt) > 0.5 {
+                // A name alone has no language, and from its sound Gemini picks one at random.
+                pending = []
+                client?.sendText("(The user called you by your name and is waiting. Say exactly \"Yes?\" and nothing else.)")
+            }
+            wasCalled = false
+            wake.reset()
             if !pending.isEmpty {
                 Task {
                     await sendFrame()
@@ -492,8 +508,9 @@ final class Agent: ObservableObject {
     // MARK: Microphone and screen
 
     private func heard(_ pcm: Data, _ detector: SpeechDetector) {
-        if phase == .disconnected { return wake.hear(pcm, isSound: detector.isSound) }
+        if isWaiting { return wake.hear(pcm, isSound: detector.isSound) }
         guard phase == .ready || phase == .connecting else { return }
+        if wasCalled { wake.hear(pcm, isSound: detector.isSound) }
         let action = gate.pass(pcm, isSound: detector.isSound)
         if phase == .ready, pending.isEmpty {
             transmit(action)

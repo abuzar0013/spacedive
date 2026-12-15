@@ -4,6 +4,8 @@
 
 <p align="center"><b>Control your Mac by voice. An open-source alternative to OpenAI Skydive.</b></p>
 
+https://github.com/user-attachments/assets/b80554f0-6ddf-4db2-a511-815ace16a1aa
+
 Spacedive is a real-time AI voice agent for macOS. Tell it what you want and it does it on your screen: it clicks, types, scrolls, drags, opens apps and websites, and talks back while it works. It is a native Swift app that does computer use over the [Gemini Live API](https://ai.google.dev/gemini-api/docs/live) (`gemini-4-live`) with your own API key.
 
 - **Talk or type.** Speech in and out, in the language you speak, or a text box over any app.

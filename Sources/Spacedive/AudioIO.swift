@@ -4,50 +4,133 @@ import AVFoundation
 /// so Apple's voice processing can cancel Spacedive's own voice out of the mic.
 /// Call from the main thread; `onChunk` is delivered there too.
 final class AudioIO {
+    enum Purpose {
+        /// Spacedive talks too, so its own voice has to be cancelled out of the mic.
+        case call
+        /// Only listening for the name. Nothing plays, and cancelling echo would take a fifth
+        /// of a CPU core around the clock.
+        case wakeWord
+    }
+
     /// A PCM16 chunk, and what the local detector made of it.
     var onChunk: ((Data, SpeechDetector) -> Void)?
 
-    var isPlaying: Bool { pendingBuffers > 0 }
+    var isPlaying: Bool { pendingBuffers > 0 || !early.isEmpty }
     /// Loudness of the last mic chunk, 0 to 1.
     var level: Float { min(1, speech.level * 12) }
 
     private static let voiceFormat = AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 1)!
+    /// Starting an engine with echo cancelling takes up to 1.5 s, which would freeze the app.
+    private static let queue = DispatchQueue(label: "com.spacedive.audio", qos: .userInitiated)
 
-    private var engine: AVAudioEngine?
-    private var player: AVAudioPlayerNode?
-    private var echoCancelled = false
+    private struct Running {
+        let engine: AVAudioEngine
+        /// Only for calls.
+        let player: AVAudioPlayerNode?
+        let echoCancelled: Bool
+        /// Tells its chunks from those of an engine it replaced.
+        let id: Int
+
+        func stop() {
+            engine.inputNode.removeTap(onBus: 0)
+            player?.stop()
+            engine.stop()
+        }
+    }
+
+    private var running: Running?
+    /// Counts starts and stops, so a start that was overtaken is thrown away.
+    private var latest = 0
+    private var isStarting = false
+    /// Arrived before the engine was up.
+    private var early: [Data] = []
     private var pendingBuffers = 0
     private var generation = 0
     private var configObserver: NSObjectProtocol?
     private var speech = SpeechDetector()
 
-    func start() throws {
-        stop()
-        do {
-            try startEngine(voiceProcessing: true)
-        } catch {
-            // Some audio devices refuse voice processing. Without it the mic is
-            // muted while Spacedive talks, so it can't hear itself.
-            stop()
-            try startEngine(voiceProcessing: false)
+    /// Returns at once. What ran before keeps listening until the new engine takes over, so
+    /// nothing that is said in between gets lost.
+    func start(for purpose: Purpose, failed: @escaping (Error) -> Void) {
+        latest += 1
+        let id = latest
+        isStarting = true
+        let deliver = { [weak self] (pcm: Data) in DispatchQueue.main.async { self?.deliver(pcm, from: id) } }
+        Self.queue.async {
+            let result = Result { try Self.launch(purpose, id: id, deliver: deliver) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.latest == id else { return (try? result.get())?.stop() ?? () }
+                self.isStarting = false
+                switch result {
+                case .success(let new): self.take(over: new, for: purpose)
+                case .failure(let error):
+                    self.stop()
+                    failed(error)
+                }
+            }
         }
     }
 
-    private func startEngine(voiceProcessing: Bool) throws {
+    private func take(over new: Running, for purpose: Purpose) {
+        tearDown()
+        running = new
+        // Headphones plugged in, default device changed: the engine stops itself.
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: new.engine, queue: .main
+        ) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                guard let self, let running = self.running, running.id == new.id, !self.isStarting, !running.engine.isRunning else { return }
+                self.start(for: purpose) { _ in }
+            }
+        }
+        let waiting = early
+        early = []
+        waiting.forEach(play)
+    }
+
+    func stop() {
+        latest += 1
+        isStarting = false
+        early = []
+        tearDown()
+    }
+
+    private func tearDown() {
+        if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
+        configObserver = nil
+        generation += 1
+        pendingBuffers = 0
+        // Letting go of echo cancelling takes a third of a second, too long to wait for here.
+        if let running { DispatchQueue.global(qos: .userInitiated).async { running.stop() } }
+        running = nil
+    }
+
+    // MARK: Starting, off the main thread
+
+    private static func launch(_ purpose: Purpose, id: Int, deliver: @escaping (Data) -> Void) throws -> Running {
+        guard purpose == .call else { return try launch(id: id, speaks: false, cancelsEcho: false, deliver: deliver) }
+        // Some audio devices refuse voice processing. Without it the mic is
+        // muted while Spacedive talks, so it can't hear itself.
+        return try (try? launch(id: id, speaks: true, cancelsEcho: true, deliver: deliver))
+            ?? launch(id: id, speaks: true, cancelsEcho: false, deliver: deliver)
+    }
+
+    private static func launch(id: Int, speaks: Bool, cancelsEcho: Bool, deliver: @escaping (Data) -> Void) throws -> Running {
         let engine = AVAudioEngine()
-        let player = AVAudioPlayerNode()
         let input = engine.inputNode
-        if voiceProcessing {
+        if cancelsEcho {
             try input.setVoiceProcessingEnabled(true)
             input.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: false, duckingLevel: .min)
         }
-        engine.attach(player)
-        engine.connect(player, to: engine.mainMixerNode, format: Self.voiceFormat)
-
-        // Set by hand because the default connection copies the device's format, which
-        // doesn't work with the voice unit and is briefly invalid after it fails.
-        engine.connect(engine.mainMixerNode, to: engine.outputNode,
-                       format: AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1))
+        let player = speaks ? AVAudioPlayerNode() : nil
+        if let player {
+            engine.attach(player)
+            engine.connect(player, to: engine.mainMixerNode, format: voiceFormat)
+            // Set by hand because the default connection copies the device's format, which
+            // doesn't work with the voice unit and is briefly invalid after it fails.
+            engine.connect(engine.mainMixerNode, to: engine.outputNode,
+                           format: AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1))
+        }
 
         guard input.outputFormat(forBus: 0).sampleRate > 0 else {
             throw NSError(domain: "Spacedive", code: 1, userInfo: [NSLocalizedDescriptionKey: "No microphone found"])
@@ -55,59 +138,38 @@ final class AudioIO {
         // No explicit format: right after a device change the reported one can be
         // stale, and AVAudioEngine crashes the app on a mismatch.
         let converter = MicConverter()
-        input.installTap(onBus: 0, bufferSize: 4800, format: nil) { [weak self] buffer, _ in
-            guard let pcm = converter.convert(buffer) else { return }
-            DispatchQueue.main.async { self?.deliver(pcm) }
+        input.installTap(onBus: 0, bufferSize: 4800, format: nil) { buffer, _ in
+            if let pcm = converter.convert(buffer) { deliver(pcm) }
         }
 
-        self.engine = engine
-        self.player = player
-        echoCancelled = voiceProcessing
-        engine.prepare()
-        try engine.start()
-        player.play()
-
-        // Headphones plugged in, default device changed: the engine stops itself.
-        configObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
-        ) { [weak self, weak engine] _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                guard let self, let engine, self.engine === engine, !engine.isRunning else { return }
-                try? self.start()
-            }
+        let running = Running(engine: engine, player: player, echoCancelled: cancelsEcho, id: id)
+        do {
+            engine.prepare()
+            try engine.start()
+        } catch {
+            running.stop()
+            throw error
         }
-    }
-
-    func stop() {
-        if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
-        configObserver = nil
-        generation += 1
-        pendingBuffers = 0
-        engine?.inputNode.removeTap(onBus: 0)
-        player?.stop()
-        engine?.stop()
-        engine = nil
-        player = nil
+        player?.play()
+        return running
     }
 
     // MARK: Mic
 
-    private func deliver(_ pcm: Data) {
-        guard engine != nil else { return }
-        if !echoCancelled && isPlaying {
-            let silence = Data(count: pcm.count)
-            speech.hear(silence)
-            onChunk?(silence, speech)
-        } else {
-            speech.hear(pcm)
-            onChunk?(pcm, speech)
-        }
+    private func deliver(_ pcm: Data, from id: Int) {
+        guard let running, running.id == id else { return }
+        let heard = !running.echoCancelled && isPlaying ? Data(count: pcm.count) : pcm
+        speech.hear(heard)
+        onChunk?(heard, speech)
     }
 
     // MARK: Playback
 
     func play(_ pcm: Data) {
-        guard let player, let engine, engine.isRunning else { return }
+        guard let player = running?.player, running?.engine.isRunning == true else {
+            if isStarting { early.append(pcm) }
+            return
+        }
         let count = pcm.count / 2
         guard count > 0, let buffer = AVAudioPCMBuffer(pcmFormat: Self.voiceFormat, frameCapacity: AVAudioFrameCount(count)) else { return }
         buffer.frameLength = AVAudioFrameCount(count)
@@ -130,8 +192,9 @@ final class AudioIO {
     func stopPlayback() {
         generation += 1
         pendingBuffers = 0
-        player?.stop()
-        if engine?.isRunning == true { player?.play() }
+        early = []
+        running?.player?.stop()
+        if running?.engine.isRunning == true { running?.player?.play() }
     }
 }
 

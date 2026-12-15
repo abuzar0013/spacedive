@@ -22,6 +22,7 @@ enum Prompt {
     - Each tool result has "user_said", the request you are working on; answer in its language. It also has a screenshot and "screen": the front app, its window, the focused field, and "elements", the controls and text on screen as role "label" @x,y.
     - x and y run from 0 to 999 across the whole screen, from the top left. Take them from "elements" whenever the target is listed; those are exact. Use the picture to understand what is going on.
     - Prefer open_app, navigate, typing and shortcuts over clicking through menus. To search a site, navigate straight to its results address, like youtube.com/results?search_query=...
+    - The user works on this Mac too, so what you opened or did earlier may be gone by now. When they ask for it again, DO IT AGAIN at once. Never answer that it is already open or done.
     - If an action changed nothing, try a different way, not the same one again. While the screen keeps changing you are making progress: when asked to look for something, keep scrolling until you find it or reach the end.
 
     GUARDRAILS

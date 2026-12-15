@@ -14,6 +14,7 @@ final class Overlay {
     private var highlightPanel: NSPanel?
     private var timer: Timer?
     private var position: CGPoint?
+    private var lastStep = 0.0
     private(set) var showsPointer = false
     private var hideCaptionTask: Task<Void, Never>?
     private var hideHighlightTask: Task<Void, Never>?
@@ -69,11 +70,18 @@ final class Overlay {
         let target = CGPoint(x: mouse.x + 8, y: mouse.y - 58)
         let current = position ?? target
         guard hypot(target.x - current.x, target.y - current.y) > 0.3 || position == nil else { return }
-        let next = CGPoint(x: current.x + (target.x - current.x) * 0.35, y: current.y + (target.y - current.y) * 0.35)
+        let now = ProcessInfo.processInfo.systemUptime
+        let part = Self.catchUp(after: now - lastStep)
+        lastStep = now
+        let next = CGPoint(x: current.x + (target.x - current.x) * part, y: current.y + (target.y - current.y) * part)
         position = next
         pointer.setFrameOrigin(next)
         placeCaption()
     }
+
+    /// How much of the distance to the mouse to cover. Goes by time, not by frames, or the pointer
+    /// would fall behind whenever the Mac is busy and frames get dropped.
+    static func catchUp(after seconds: Double) -> Double { 1 - exp(-min(max(seconds, 1 / 120), 0.2) / 0.025) }
 
     // MARK: Caption
 

@@ -1,5 +1,6 @@
 import AVFoundation
 import Speech
+import os
 
 /// Waits for "Hey Juno" while the call is disconnected. Runs entirely on this Mac: it uses
 /// Apple's on-device recognition and has no online fallback.
@@ -14,12 +15,20 @@ final class WakeListener {
     var onWake: (([Data]) -> Void)?
     /// Handed to the call on waking, because the user may still be talking.
     private(set) var gate = MicGate()
+    /// Whether anything was said after the name. Keeps up for as long as `hear` is called.
+    private(set) var heardMore = false
+    private var isAwake = false
 
     private let recognizer: SFSpeechRecognizer? = {
         let locales = Locale.current.region?.identifier == "IN" ? ["en-IN", "en-US"] : ["en-US", "en-IN"]
         return locales.lazy.compactMap { SFSpeechRecognizer(locale: Locale(identifier: $0)) }.first { $0.supportsOnDeviceRecognition }
     }()
     private var attempt: Attempt?
+    /// Already at the end of their sound, but the recognizer still owes an answer. On a busy
+    /// Mac it can take longer than the pause that ended them.
+    private var finishing: [Attempt] = []
+    private var lastFailure = -Double.infinity
+    private let log = Logger(subsystem: "com.spacedive.app", category: "wake word")
 
     // MARK: Permission
 
@@ -40,34 +49,44 @@ final class WakeListener {
             // Long stretches of talk or television: start over now and then, with a
             // second of overlap in case the name falls on the seam.
             if let current, current.seconds > 15 {
-                current.finish()
-                attempt = nil
+                finishAttempt()
                 let next = begin()
                 for chunk in current.audio.suffix(10) { next?.add(chunk, isSound: true) }
             }
         case .endStream:
-            attempt?.finish()
-            attempt = nil
+            finishAttempt()
         case .keepAlive, .nothing:
             break
         }
     }
 
+    private func finishAttempt() {
+        guard let attempt else { return }
+        attempt.finish()
+        finishing.append(attempt)
+        self.attempt = nil
+    }
+
     func reset() {
-        attempt?.cancel()
-        attempt = nil
+        (finishing + [attempt].compactMap { $0 }).forEach { $0.cancel() }
+        (attempt, finishing) = (nil, [])
         gate = MicGate()
+        (isAwake, heardMore) = (false, false)
     }
 
     private func begin() -> Attempt? {
-        guard let recognizer, isUsable else { return nil }
+        guard let recognizer, isUsable, ProcessInfo.processInfo.systemUptime - lastFailure > 1 else { return nil }
         let new = Attempt()
-        new.task = recognizer.recognitionTask(with: new.request) { [weak self, weak new] result, _ in
-            // Errors here only mean that nothing was recognized.
-            guard let text = result?.bestTranscription.formattedString else { return }
+        new.task = recognizer.recognitionTask(with: new.request) { [weak self, weak new] result, error in
+            // Every guess counts, not only the likeliest.
+            let texts = result?.transcriptions.map(\.formattedString) ?? []
             MainActor.assumeIsolated {
-                guard let self, let new, !new.isOver, Self.isCall(text) else { return }
-                new.cancel()
+                guard let self, let new, !new.isOver else { return }
+                if let error { self.failed(new, error as NSError) } else if result?.isFinal == true { self.finishing.removeAll { $0 === new } }
+                guard let rest = texts.lazy.compactMap(Self.wordsAfterCall).first else { return }
+                self.heardMore = !rest.isEmpty
+                guard !self.isAwake else { return }
+                self.isAwake = true
                 self.onWake?(new.audioFromWakePhrase)
             }
         }
@@ -75,12 +94,29 @@ final class WakeListener {
         return new
     }
 
-    /// "Hey Juno" anywhere, or a sentence that starts with the name.
-    nonisolated static func isCall(_ text: String) -> Bool {
+    private func failed(_ dead: Attempt, _ error: NSError) {
+        finishing.removeAll { $0 === dead }
+        // 1110: there was sound, but no speech in it.
+        if error.code != 1110 { log.error("\(error.domain, privacy: .public) \(error.code)") }
+        guard attempt === dead else { return }
+        // It would go on swallowing sound. The next sound starts over.
+        attempt = nil
+        lastFailure = ProcessInfo.processInfo.systemUptime
+    }
+
+    /// What follows "Hey Juno" anywhere, or the name at the start of a sentence. Nil without it.
+    nonisolated static func wordsAfterCall(in text: String) -> [String]? {
         // "Play" is what the recognizer makes of "hey" in some American voices.
         let greetings: Set = ["hey", "hi", "hello", "ok", "okay", "he", "hay", "oh", "are", "arre", "arey", "play"]
         let words = text.lowercased().split { !$0.isLetter }.map(String.init)
-        return words.indices.contains { words[$0] == name.lowercased() && ($0 == 0 || greetings.contains(words[$0 - 1])) }
+        // Spelled another way, it has to come right after a greeting. Not "juna": that is also the
+        // first half of Junaid.
+        let soundsLike: Set = [name.lowercased(), "juneau", "junoh", "joono", "jhuno"]
+        guard let call = words.indices.first(where: {
+            $0 == 0 ? words[$0] == name.lowercased() : soundsLike.contains(words[$0]) && greetings.contains(words[$0 - 1])
+        }) else { return nil }
+        // Calling twice is still only calling.
+        return words[(call + 1)...].filter { !soundsLike.contains($0) && !greetings.contains($0) }
     }
 
     /// One stretch of sound being recognized.
