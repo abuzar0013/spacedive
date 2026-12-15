@@ -15,11 +15,17 @@ final class Agent: ObservableObject {
     }
 
     @Published private(set) var phase: Phase = .off { didSet { updateMood() } }
+    /// Mic off and replies as text, for typing instead of talking.
+    @Published private(set) var quiet = false
+    var isOnCall: Bool { phase == .ready || phase == .connecting }
     /// The latest exchange.
     private var heardText = ""
     private var saidText = ""
+    private var saidAt = Date.distantPast
     /// Gemini refused the key; the argument says why.
     var onKeyRejected: ((String) -> Void)?
+    /// Called right before tools run.
+    var onTask: (() -> Void)?
 
     private let log = Logger(subsystem: "com.spacedive.app", category: "agent")
     private let overlay = Overlay()
@@ -45,9 +51,15 @@ final class Agent: ObservableObject {
     private var textRefused = false
 
     private var queue: [[ToolCall]] = []
+    private var running: [ToolCall] = []
     private var worker: Task<Void, Never>?
     private var cancelledCalls: Set<String> = []
-    private var stoppedByUser = false
+    /// From the first tool call to the end of the model's turn, thinking in between included.
+    private var taskRunning = false
+    /// The task has used the mouse or keyboard, not just looked or pointed.
+    private var usedHands = false
+    private var halt = Halt()
+    private var takeover = Takeover()
 
     private var gate = MicGate()
     /// Mic audio waiting for the connection to come up.
@@ -59,6 +71,11 @@ final class Agent: ObservableObject {
     private var lastSpeechAt = Date.distantPast
 
     private var escapeMonitor: Any?
+    private var mouseMonitor: Any?
+    /// Stands in for the mic's clock while it is off.
+    private var quietTimer: Timer?
+    /// Typed while the connection wasn't up yet.
+    private var typedText: String?
 
     private var heardIsOld = true
     private var saidIsOld = true
@@ -74,7 +91,7 @@ final class Agent: ObservableObject {
                 guard let self else { return }
                 if self.phase == .disconnected { return self.waitForWakeWord() }
                 guard self.phase == .ready || self.phase == .connecting else { return }
-                try? self.audio.start()
+                if !self.quiet { try? self.audio.start() }
                 self.connect()
             }
         }
@@ -87,16 +104,21 @@ final class Agent: ObservableObject {
         guard Settings.apiKey != nil else { return }
         stop()
         announceReady = announce
-        watchEscape()
-        do {
-            try audio.start()
-        } catch {
-            fail("Microphone problem: \(error.localizedDescription)")
-            return
-        }
+        watchUser()
+        guard startMic() else { return }
         stayAwake()
         failedAttempts = 0
         connect()
+    }
+
+    private func startMic() -> Bool {
+        do {
+            try audio.start()
+            return true
+        } catch {
+            fail("Microphone problem: \(error.localizedDescription)")
+            return false
+        }
     }
 
     /// Everything off, the mic included.
@@ -104,6 +126,8 @@ final class Agent: ObservableObject {
         reconnectTask?.cancel()
         dropConnection()
         audio.stop()
+        endQuiet()
+        typedText = nil
         overlay.hide()
         wake.reset()
         gate = MicGate()
@@ -126,9 +150,10 @@ final class Agent: ObservableObject {
     /// turned on the wake word.
     func hangUp() {
         log.info("hung up")
+        let audible = speaks
         stop()
         phase = .disconnected
-        if Settings.voiceOutput { NSSound(named: "Bottle")?.play() }
+        if audible { NSSound(named: "Bottle")?.play() }
         waitForWakeWord()
     }
 
@@ -172,24 +197,107 @@ final class Agent: ObservableObject {
         if !gate.isOpen { pending += [.send([Data(count: 32000)]), .endStream] }
         wake.reset()
         if Settings.voiceOutput { NSSound(named: "Pop")?.play() }
-        watchEscape()
+        watchUser()
         failedAttempts = 0
         connect()
     }
 
-    /// Esc stops whatever is running, except when Spacedive pressed it itself.
-    /// Installed on start: a monitor added before Accessibility is granted stays deaf.
-    private func watchEscape() {
+    /// Esc or reaching for the mouse stops whatever is running, except when Spacedive did it
+    /// itself. Installed on start: a monitor added before Accessibility is granted stays deaf.
+    private func watchUser() {
+        if mouseMonitor == nil {
+            mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
+                guard event.cgEvent?.getIntegerValueField(.eventSourceUserData) != Computer.eventTag else { return }
+                MainActor.assumeIsolated { self?.userUsedMouse(event) }
+            }
+        }
         guard escapeMonitor == nil else { return }
         escapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard event.keyCode == 53,
                   event.cgEvent?.getIntegerValueField(.eventSourceUserData) != Computer.eventTag else { return }
-            MainActor.assumeIsolated { self?.interruptByUser() }
+            MainActor.assumeIsolated { self?.interruptByUser(.escape) }
         }
     }
 
+    private func userUsedMouse(_ event: NSEvent) {
+        let isMove = event.type == .mouseMoved || event.type == .leftMouseDragged
+        let wantsMouse = !isMove || takeover.moved(x: event.deltaX, y: event.deltaY, at: event.timestamp)
+        guard wantsMouse, taskRunning, halt.reason == nil,
+              Takeover.isPossible(usedHands: usedHands, isWorking: worker != nil || !queue.isEmpty,
+                                  isTalking: audio.isPlaying || Date().timeIntervalSince(saidAt) < 1) else { return }
+        log.info("user took the mouse")
+        interruptByUser(.mouse)
+        // Not over a reply that is still being read.
+        if speaks || saidIsOld { overlay.showCaption("It’s all yours.", for: 2) }
+    }
+
+    // MARK: Typing
+
+    /// The text box opened. What it says may change the task, and the keys must not mix.
+    func pauseForTyping() {
+        if taskRunning { interruptByUser(.typing) }
+    }
+
+    /// A typed request. One made while connecting goes out as soon as the call is up.
+    func submit(_ text: String) {
+        guard isOnCall else { return }
+        typedText = typedText.map { $0 + "\n" + text } ?? text
+        if phase == .ready { sendTyped() }
+    }
+
+    private func sendTyped() {
+        let client = client
+        Task {
+            // A task stopped for this still has to report back first.
+            await worker?.value
+            await sendFrame()
+            guard self.client === client, phase == .ready, let text = typedText else { return }
+            typedText = nil
+            halt.end()
+            heardText = text
+            heardIsOld = false
+            audio.stopPlayback()
+            client?.sendText(text)
+        }
+    }
+
+    func setQuiet(_ on: Bool) {
+        guard isOnCall, on != quiet else { return }
+        if on {
+            audio.stop()
+            beQuiet()
+        } else {
+            endQuiet()
+            guard startMic() else { return }
+        }
+        voiceOutputChanged()
+    }
+
+    private func beQuiet() {
+        quiet = true
+        // Silence keeps the connection alive and lets due reconnects happen, as the mic would.
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.heard(Data(count: 32000), SpeechDetector()) }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        quietTimer = timer
+    }
+
+    private func endQuiet() {
+        quietTimer?.invalidate()
+        quietTimer = nil
+        quiet = false
+    }
+
+    private static var now: Double { ProcessInfo.processInfo.systemUptime }
+
+    // MARK: Voice and text
+
+    /// Whether replies are spoken right now.
+    private var speaks: Bool { Settings.voiceOutput && !quiet }
+
     func voiceOutputChanged() {
-        if Settings.voiceOutput { overlay.hideCaption() } else { audio.stopPlayback() }
+        if speaks { overlay.hideCaption() } else { audio.stopPlayback() }
         saidIsOld = true
         // The modality is fixed when connecting, so switching it takes a new connection.
         if wantedOutput != output { reconnectWhenIdle = true }
@@ -200,18 +308,20 @@ final class Agent: ObservableObject {
     /// something, so the user hears what they picked.
     func voiceChanged() {
         voiceIsNew = true
-        guard phase == .ready || phase == .connecting, output == .audio else { return }
+        guard isOnCall, output == .audio, speaks else { return }
         introduceVoice = true
         reconnectWhenIdle = true
     }
 
-    private var wantedOutput: OutputModality { Settings.voiceOutput || textRefused ? .audio : .text }
+    private var wantedOutput: OutputModality { speaks || textRefused ? .audio : .text }
 
     private func dropConnection() {
         client?.close()
         client = nil
         queue = []
         worker?.cancel()
+        taskRunning = false
+        halt = Halt()
         toolbox.computer.releaseAll()
         audio.stopPlayback()
         reconnectWhenIdle = false
@@ -313,6 +423,7 @@ final class Agent: ObservableObject {
                     waiting.forEach(transmit)
                 }
             }
+            if typedText != nil { sendTyped() }
             let current = client
             Task { [weak self] in
                 // Only a connection that lasts clears the failure count, or a
@@ -322,18 +433,21 @@ final class Agent: ObservableObject {
                 self.failedAttempts = 0
             }
         case .audio(let pcm):
-            if Settings.voiceOutput { audio.play(pcm) }
+            if speaks { audio.play(pcm) }
         case .outputText(let text):
             saidText = saidIsOld ? text : saidText + text
             saidIsOld = false
+            saidAt = Date()
             heardIsOld = true
-            if !Settings.voiceOutput || output == .text { overlay.showCaption(saidText) }
+            if !speaks || output == .text { overlay.showCaption(saidText) }
         case .inputText(let text):
             heardText = heardIsOld ? text : heardText + text
             heardIsOld = false
+            halt.heardWords(at: Self.now)
             // Speech too quiet for the local detector still deserves a fresh look.
             if worker == nil, Date().timeIntervalSince(lastFrameAt) > 2 { sendFrameSoon() }
         case .interrupted:
+            if worker == nil { taskRunning = false }
             audio.stopPlayback()
             overlay.hideCaption()
             saidIsOld = true
@@ -343,16 +457,28 @@ final class Agent: ObservableObject {
             }
             saidIsOld = true
             heardIsOld = true
-            if !Settings.voiceOutput || output == .text { overlay.hideCaption(after: min(15, 3 + Double(saidText.count) * 0.05)) }
+            if worker == nil, queue.isEmpty {
+                taskRunning = false
+                halt.end()
+                // The model can forget a key_up or mouse_up, and Cmd would stay down for the user.
+                toolbox.computer.releaseAll()
+            }
+            if !speaks || output == .text { overlay.hideCaption(after: min(15, 3 + Double(saidText.count) * 0.05)) }
             if hangUpAfterReply { hangUpOnceQuiet() }
         case .toolCalls(let calls):
             saidIsOld = true
             heardIsOld = true
+            if !taskRunning {
+                taskRunning = true
+                usedHands = false
+                takeover.taskStarted(at: Self.now)
+            }
             queue.append(calls)
             runNext()
         case .toolCallsCancelled(let ids):
             cancelledCalls.formUnion(ids)
             worker?.cancel()
+            taskRunning = false
             hangUpAfterReply = false
         case .resumeHandle(let handle):
             resumeHandle = handle
@@ -377,6 +503,7 @@ final class Agent: ObservableObject {
         }
         if detector.isSpeech {
             lastSpeechAt = Date()
+            halt.userIsSpeaking()
             // Screenshots go out only while someone talks and after actions, not
             // around the clock: cheaper, and the idle screen stays private.
             if worker == nil { sendFrameSoon() }
@@ -412,7 +539,7 @@ final class Agent: ObservableObject {
         let fingerprint = frame.fingerprint
         guard Frame.changed(fingerprint, sentFingerprint) else { return }
         sentFingerprint = fingerprint
-        client?.sendFrame(frame.jpeg)
+        if let jpeg = try? frame.jpeg() { client?.sendFrame(jpeg) }
     }
 
     // MARK: Tool calls
@@ -420,9 +547,10 @@ final class Agent: ObservableObject {
     private func runNext() {
         guard worker == nil, !queue.isEmpty, let client else { return }
         let calls = queue.removeFirst()
-        stoppedByUser = false
+        running = calls
         worker = Task { [weak self] in
             await self?.run(calls, for: client)
+            self?.running = []
             self?.worker = nil
             self?.updateMood()
             self?.runNext()
@@ -431,7 +559,16 @@ final class Agent: ObservableObject {
     }
 
     private func run(_ calls: [ToolCall], for client: LiveClient) async {
+        let ids = calls.map(\.id)
+        var isStopped: Bool { ids.contains { halt.reason(for: $0) != nil } }
+        if !isStopped {
+            onTask?()
+            if calls.contains(where: { !Toolbox.handsOff.contains($0.name) }) { usedHands = true }
+        }
+        let began = Date()
         var responses: [ToolResponse] = []
+        var lastTried: ToolCall?
+        var hasFailed = false
         for call in calls {
             log.info("tool \(call.name, privacy: .public)")
             if call.name == Toolbox.endCall {
@@ -442,42 +579,44 @@ final class Agent: ObservableObject {
             var body: [String: Any]
             do {
                 try Task.checkCancellation()
+                if halt.reason(for: call.id) != nil { throw CancellationError() }
+                // It would hit whatever is there instead, like typing into the wrong app.
+                if hasFailed { throw ActionError("Not done, because the step before it failed.") }
+                lastTried = call
                 body = try await toolbox.run(call)
             } catch is CancellationError {
                 toolbox.computer.releaseAll()
                 body = ["error": "Cancelled"]
             } catch {
                 body = ["error": error.localizedDescription]
+                hasFailed = true
             }
             responses.append(ToolResponse(id: call.id, name: call.name, body: body))
         }
 
-        if !Task.isCancelled, let last = calls.last, last.name != Toolbox.endCall {
+        if !Task.isCancelled, !isStopped, let lastTried, let last = calls.last, !Toolbox.changesNothing.contains(last.name) {
             do {
-                try await toolbox.computer.pause(calls.map { Toolbox.settleTime(after: $0.name) }.max() ?? 0)
-                let frame = try await Screen.capture()
-                toolbox.bounds = frame.bounds
+                let (frame, facts) = try await toolbox.observe(after: lastTried)
                 lastFrameAt = Date()
-                responses[responses.count - 1].screenshot = frame.jpeg
-                let facts = await toolbox.screenFacts(after: last, frame: frame)
+                responses[responses.count - 1].screenshot = try frame.jpeg()
                 if !facts.isEmpty { responses[responses.count - 1].body["screen"] = facts }
-            } catch is CancellationError {
-                // Answered below, if the server still wants an answer.
             } catch {
                 responses[responses.count - 1].body["screenshot"] = "unavailable: \(error.localizedDescription)"
             }
         }
 
+        defer { halt.answered(ids) }
         guard self.client === client else { return }
         var wanted = responses.filter { !cancelledCalls.contains($0.id) }
-        cancelledCalls.subtract(calls.map(\.id))
+        cancelledCalls.subtract(ids)
         guard !wanted.isEmpty else { return }
-        if stoppedByUser {
-            for i in wanted.indices { wanted[i].body["error"] = "The user pressed Esc to stop you. Stop and wait for them." }
+        for i in wanted.indices {
+            if let reason = halt.reason(for: wanted[i].id) { wanted[i].body["error"] = reason.rawValue }
         }
         // Keeps the reply in the user's language, and the request in view when a long task
         // pushes the original out of the compressed context.
         if !heardText.isEmpty { wanted[wanted.count - 1].body["user_said"] = heardText }
+        log.info("took \(Date().timeIntervalSince(began), format: .fixed(precision: 2), privacy: .public) s")
         client.sendToolResponses(wanted)
         if hangUpAfterReply {
             // In case no goodbye comes.
@@ -499,12 +638,13 @@ final class Agent: ObservableObject {
         }
     }
 
-    private func interruptByUser() {
-        guard worker != nil || audio.isPlaying else { return }
-        if worker != nil {
-            stoppedByUser = true
+    private func interruptByUser(_ reason: Halt.Reason) {
+        guard taskRunning || audio.isPlaying else { return }
+        if taskRunning {
+            halt.stop(reason, calls: (running + queue.joined()).map(\.id), at: Self.now)
             worker?.cancel()
         }
+        guard reason.silences else { return }
         audio.stopPlayback()
         overlay.hideCaption()
     }

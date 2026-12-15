@@ -17,6 +17,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let agent = Agent()
     private let setup = SetupWindow()
     private let panel = MenuPanel()
+    private let bar = CommandBar()
+    private var hotKey: HotKey?
     private var statusItem: NSStatusItem?
     private var settingUp = false
     private var phaseWatcher: AnyCancellable?
@@ -35,7 +37,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Dimmed while no call is up.
         phaseWatcher = agent.$phase.sink { [weak item] phase in item?.button?.appearsDisabled = phase != .ready }
 
+        hotKey = HotKey { [weak self] in MainActor.assumeIsolated { self?.toggleBar() } }
         agent.onKeyRejected = { [weak self] reason in self?.askForKey(error: reason) }
+        // An open text box has the keyboard and would get what Juno types.
+        agent.onTask = { [weak self] in self?.bar.close() }
         begin()
     }
 
@@ -58,6 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func askForKey(error: String? = nil) {
         settingUp = true
+        bar.close()
         setup.show(APIKeyView(initialError: error) { [weak self] in self?.begin() })
     }
 
@@ -74,10 +80,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // MARK: Text box
+
+    private func toggleBar() {
+        guard !bar.isOpen else { return bar.close() }
+        guard Settings.apiKey != nil, Permissions.allGranted else { return begin() }
+        panel.close()
+        agent.pauseForTyping()
+        bar.open(CommandBarView(agent: agent, connect: { [weak self] in self?.agent.start() }, submit: { [weak self] text in
+            // Closed first, so the keyboard is back with the front app before anything is typed there.
+            self?.bar.close()
+            self?.agent.submit(text)
+        }, toggleMic: { [weak self] in
+            guard let self else { return }
+            self.agent.setQuiet(!self.agent.quiet)
+        }, close: { [weak self] in self?.bar.close() }))
+    }
+
     // MARK: Menu bar
 
     @objc private func togglePanel() {
         guard !panel.isOpen, let button = statusItem?.button else { return panel.close() }
+        bar.close()
         func closing(_ action: @escaping () -> Void) -> () -> Void {
             { [weak self] in self?.panel.close(); action() }
         }
@@ -88,7 +112,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                  // Setup opens its own window; the panel would sit on top of it.
                                  if Settings.apiKey == nil || !Permissions.allGranted { self?.panel.close() }
                                  self?.begin()
-                             }),
+                             },
+                             type: { [weak self] in self?.toggleBar() }),
                    below: button)
     }
 

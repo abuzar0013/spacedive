@@ -13,6 +13,7 @@
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSSpeechRecognitionUsageDescription</key><string>Spacedive waits for "Hey Juno" while disconnected. This happens on your Mac.</string>
+    <key>NSDesktopFolderUsageDescription</key><string>Spacedive saves the screenshots you ask for on your desktop.</string>
     <key>NSMicrophoneUsageDescription</key><string>Spacedive listens for what you want it to do.</string>
 </dict>
 </plist>

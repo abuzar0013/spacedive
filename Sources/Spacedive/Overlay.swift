@@ -255,6 +255,22 @@ private struct Spinner: View {
     }
 }
 
+// MARK: - Bubble
+
+extension View {
+    /// Dark in light mode too: these float over any app, and glass turns dark over a dark one
+    /// while the text on it stays black.
+    func bubble(cornerRadius: CGFloat) -> some View {
+        background {
+            let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            shape.fill(Color(red: 0.07, green: 0.07, blue: 0.12).opacity(0.92))
+                .overlay(shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.28), .white.opacity(0.06)], startPoint: .top, endPoint: .bottom), lineWidth: 1))
+                .shadow(color: .black.opacity(0.35), radius: 8, y: 4)
+        }
+        .environment(\.colorScheme, .dark)
+    }
+}
+
 // MARK: - Caption
 
 private final class CaptionModel: ObservableObject {
@@ -285,12 +301,7 @@ private struct CaptionView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .padding(.horizontal, Self.padding.width)
             .padding(.vertical, Self.padding.height)
-            .background {
-                let shape = RoundedRectangle(cornerRadius: 15, style: .continuous)
-                shape.fill(Color(red: 0.07, green: 0.07, blue: 0.12).opacity(0.92))
-                    .overlay(shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.28), .white.opacity(0.06)], startPoint: .top, endPoint: .bottom), lineWidth: 1))
-                    .shadow(color: .black.opacity(0.35), radius: 8, y: 4)
-            }
+            .bubble(cornerRadius: 15)
             .padding(Self.margin)
     }
 }

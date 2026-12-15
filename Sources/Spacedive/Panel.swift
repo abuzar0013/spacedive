@@ -107,6 +107,7 @@ struct PanelView: View {
     let changeKey: () -> Void
     let fixPermissions: () -> Void
     let connect: () -> Void
+    let type: () -> Void
 
     @State private var speaks = Settings.voiceOutput
     @State private var voice = Settings.voice
@@ -182,7 +183,7 @@ struct PanelView: View {
         case .off: return (missingPermissions > 0 ? "Needs permissions" : "Disconnected", .orange)
         case .disconnected: return (wakeWord && !wakeDenied ? "Say “Hey \(WakeListener.name)”" : "Disconnected", .gray)
         case .connecting: return ("Connecting…", .orange)
-        case .ready: return ("Connected", .green)
+        case .ready: return (agent.quiet ? "Connected, mic off" : "Connected", .green)
         case .failed(let message): return (message, .red)
         }
     }
@@ -266,16 +267,29 @@ struct PanelView: View {
     }
 
     private var footer: some View {
-        HStack {
-            Text("esc").font(.system(size: 10, weight: .semibold)).padding(.horizontal, 5).padding(.vertical, 2)
-                .background(RoundedRectangle(cornerRadius: 4).fill(.primary.opacity(0.09)))
-            Text("stops a task").font(.system(size: 11))
+        HStack(spacing: 5) {
+            keyCap("esc")
+            Text("stops").font(.system(size: 11)).padding(.trailing, 6)
+            Button(action: type) {
+                HStack(spacing: 5) {
+                    keyCap(HotKey.label)
+                    Text("types").font(.system(size: 11))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Type to \(WakeListener.name) instead of talking")
             Spacer()
             Button("Quit") { NSApp.terminate(nil) }.buttonStyle(.plain).font(.system(size: 12, weight: .medium)).keyboardShortcut("q")
         }
         .foregroundStyle(.secondary)
         .padding(.horizontal, 6)
         .padding(.bottom, 1)
+    }
+
+    private func keyCap(_ key: String) -> some View {
+        Text(key).font(.system(size: 10, weight: .semibold)).padding(.horizontal, 5).padding(.vertical, 2)
+            .background(RoundedRectangle(cornerRadius: 4).fill(.primary.opacity(0.09)))
     }
 
     // MARK: Pieces

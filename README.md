@@ -24,7 +24,11 @@ The assistant is called Juno. Opening the app starts a call with it.
 - Disconnecting turns the mic off. With **"Hey Juno" to connect** switched on, the mic stays on instead and saying the name starts a call; a request in the same breath is carried over. macOS shows its mic indicator for as long as that is on. It needs the Speech Recognition permission.
 - **Replies:** Voice, in one of six voices, or Text under the pointer.
 - **Pointer:** there only during a call. Blue is ready, green with bars is hearing you, violet with a spinner is working.
-- **Esc** stops the running task.
+- **Typing:** Option+Shift+Space opens a text box over any app. While no call is up it offers to connect instead. The mic button in the box turns the mic off, and replies then appear as text. Opening the box pauses a running task, and a task that starts closes the box.
+- **Stopping:** Esc, or just move or click the mouse. The task stops and the screen is yours. Only Esc, or saying or sending something new, cuts off the voice; with the mouse Juno finishes the sentence.
+- **Sending, paying and deleting:** Juno asks first and waits for your yes. That is an instruction in the prompt, the app itself doesn't hold anything back.
+- **Screenshots:** "take a screenshot of the photo on the left" saves that part as a file, where macOS puts its own screenshots.
+- **Desktop:** "go to the desktop" works from full screen apps too. It hides the windows in front and closes nothing.
 - **Language:** it starts in English and follows the language you speak.
 
 ## What leaves the Mac
@@ -42,7 +46,9 @@ While disconnected nothing is sent, and the mic is off unless "Hey Juno" is swit
 | `WakeWord.swift` | "Hey Juno", recognized on the Mac |
 | `AudioIO.swift` | Mic capture, echo cancellation, playback |
 | `Toolbox.swift` | Tool declarations and dispatch |
-| `Computer.swift` | Mouse, keyboard, apps |
+| `Computer.swift`, `Desktop.swift` | Mouse, keyboard, apps, getting to the desktop |
+| `Takeover.swift` | Tells the user reaching for the mouse from a nudge |
+| `CommandBar.swift` | Text box and its global shortcut |
 | `Screen.swift`, `UIElements.swift` | Screenshots, on-device OCR, exact positions of controls |
 | `Overlay.swift`, `Panel.swift`, `Windows.swift` | Pointer and captions, menu bar panel, setup |
 | `Brand.swift`, `scripts/make-icon.swift` | Pointer shape, colors, app icon |
@@ -60,3 +66,8 @@ While disconnected nothing is sent, and the mic is off unless "Hey Juno" is swit
 - Audio chunks of 30 ms were no faster than 100 ms, and macOS doesn't deliver less than 100 ms from a tap anyway.
 - A resumed session keeps the voice it started with, whatever the new setup says. Changing the voice therefore starts a fresh session and hands it the recent conversation as text.
 - After a burst of buffered audio the server needs to hear about a second of silence; `audioStreamEnd` alone doesn't end the turn.
+- macOS ignores its own shortcuts, like Ctrl+arrow between Spaces, when a posted arrow or F-key lacks the `fn` flag a real keyboard sends. Apps don't mind, so it looks as if the key worked.
+- After an action the app waits until the screen has changed and come to rest, at most as long as the fixed waits it used before, or 1.5 s after Return, which often loads a page. One look takes about 60 ms. It is taken right before the click or Return itself, or hovering and typing on the way there would pass for the reaction.
+- Accessibility lists thousands of rows that are scrolled out of view. Asking a table only for its visible rows, and skipping whatever lies outside its scroll area, took one reading from 1.5 s to 14 ms, and it found the rows on screen that it had missed before.
+- `AXUIElementSetMessagingTimeout` on an app covers only the app element. Set on the system-wide element it covers everything.
+- The pointer stays 5 points out of the exact corners of a screen, because a hot corner there would open Quick Note or Mission Control.

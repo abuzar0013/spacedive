@@ -27,68 +27,102 @@ enum UIElements {
         kAXValueAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute, kAXSelectedAttribute,
     ] as [String]
 
-    /// Blocking; call off the main thread.
+    /// How long an app may take to answer one question. Set on the system-wide element it counts
+    /// for all of them; set on an app it would leave its controls at the default of 6 seconds.
+    private static let limitWaiting: Void = { _ = AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.5) }()
+
+    private static func application(_ pid: pid_t) -> AXUIElement {
+        limitWaiting
+        return AXUIElementCreateApplication(pid)
+    }
+
+    /// Only what can be seen and clicked: anything scrolled out of view is left out, along with
+    /// everything in it. Blocking; call off the main thread.
     static func read(pid: pid_t, in bounds: CGRect) -> [ScreenElement] {
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 1)
+        let app = application(pid)
         // Electron apps only build their accessibility tree when asked.
         AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-
-        var focusedRef: CFTypeRef?
-        AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &focusedRef)
-        let focused = focusedRef.map { $0 as! AXUIElement }
+        let focused: AXUIElement? = attribute(kAXFocusedWindowAttribute, of: app)
 
         let deadline = Date().addingTimeInterval(timeBudget)
-        var queue = [app]
+        // Each with the part of the screen it can show up in.
+        var queue = [(element: app, area: bounds)]
         var next = 0
         var found: [ScreenElement] = []
         while next < queue.count, found.count < maxElements, Date() < deadline {
-            let element = queue[next]
+            var (element, area) = queue[next]
             next += 1
             let node = Node(element)
             if node.role == "AXWindow", let focused, !CFEqual(element, focused) { continue }
-            if interesting.contains(node.role), let label = node.label, let frame = node.frame,
-               frame.width > 2, frame.height > 2, bounds.contains(CGPoint(x: frame.midX, y: frame.midY)) {
-                let center = Screen.toNormalized(CGPoint(x: frame.midX, y: frame.midY), in: bounds)
-                // A button's own caption is usually listed again as text inside it.
-                if !found.contains(where: { $0.label == label && abs($0.x - center.x) < 12 && abs($0.y - center.y) < 12 }) {
-                    found.append(ScreenElement(role: String(node.role.dropFirst(2)), label: label, x: center.x, y: center.y))
+            // These float over whatever they belong to.
+            if ["AXMenu", "AXSheet", "AXPopover"].contains(node.role) { area = bounds }
+            // Web pages have empty boxes whose contents lie outside them, so those prove nothing.
+            if let frame = node.frame, frame.width > 2, frame.height > 2 {
+                let visible = frame.intersection(area)
+                guard visible.width > 2, visible.height > 2 else { continue }
+                if interesting.contains(node.role), let label = node.label {
+                    let center = Screen.toNormalized(CGPoint(x: visible.midX, y: visible.midY), in: bounds)
+                    // A button's own caption is usually listed again as text inside it.
+                    if !found.contains(where: { $0.label == label && abs($0.x - center.x) < 12 && abs($0.y - center.y) < 12 }) {
+                        found.append(ScreenElement(role: String(node.role.dropFirst(2)), label: label, x: center.x, y: center.y))
+                    }
                 }
+                if node.role == "AXScrollArea" { area = visible }
             }
             // A closed menu still lists its items; only open ones are on screen.
             if node.role == "AXMenuBarItem", !node.selected { continue }
-            queue += node.children
+            queue += visibleChildren(of: element, node).map { ($0, area) }
         }
         return found
     }
 
+    /// Asking a list of thousands for every row would use up all the time before the first one on
+    /// screen. Short ones aren't worth the extra question.
+    private static func visibleChildren(of element: AXUIElement, _ node: Node) -> [AXUIElement] {
+        guard node.children.count > 50 else { return node.children }
+        let name = ["AXTable", "AXOutline"].contains(node.role) ? kAXVisibleRowsAttribute : kAXVisibleChildrenAttribute
+        guard let visible: [AXUIElement] = attribute(name, of: element), !visible.isEmpty else { return node.children }
+        let header: AXUIElement? = attribute(kAXHeaderAttribute, of: element)
+        return [header].compactMap { $0 } + visible
+    }
+
+    private static func attribute<T>(_ name: String, of element: AXUIElement) -> T? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
+        return value as? T
+    }
+
     /// What is in front and where the keyboard goes: facts the model can check itself against.
-    struct Focus: Sendable {
+    struct Focus: @unchecked Sendable {
         var window: String?
         var field: String?
         /// Whether the focused field contains the given text; nil when it can't be read.
         var containsText: Bool?
+        /// The focused field itself.
+        fileprivate(set) var element: AXUIElement?
     }
 
     /// Blocking; call off the main thread.
     static func focus(pid: pid_t, lookingFor text: String? = nil) -> Focus {
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 1)
+        let app = application(pid)
         var focus = Focus()
-        var ref: CFTypeRef?
-        if AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &ref) == .success, let window = ref {
-            focus.window = Node(window as! AXUIElement).label
-        }
-        ref = nil
-        if AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &ref) == .success, let element = ref {
-            let node = Node(element as! AXUIElement)
+        if let window: AXUIElement = attribute(kAXFocusedWindowAttribute, of: app) { focus.window = Node(window).label }
+        if let element: AXUIElement = attribute(kAXFocusedUIElementAttribute, of: app) {
+            let node = Node(element)
+            focus.element = element
             focus.field = [String(node.role.dropFirst(2)), node.label].compactMap { $0 }.joined(separator: ": ")
-            if let text, !node.isSecure, let value = node.value {
-                func plain(_ s: String) -> String { s.components(separatedBy: .whitespacesAndNewlines).joined().lowercased() }
-                focus.containsText = plain(value).contains(plain(text))
-            }
+            if let text { focus.containsText = node.contains(text) }
         }
         return focus
+    }
+
+    /// Whether a field still contains the given text; nil when it is gone or can't be read. Blocking.
+    static func field(_ element: AXUIElement, contains text: String) -> Bool? { Node(element).contains(text) }
+
+    static func minimizeWindows(pid: pid_t) {
+        for window: AXUIElement in attribute(kAXWindowsAttribute, of: application(pid)) ?? [] {
+            AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+        }
     }
 
     private struct Node {
@@ -99,6 +133,12 @@ enum UIElements {
         var selected = false
         var isSecure = false
         var value: String?
+
+        func contains(_ text: String) -> Bool? {
+            guard !isSecure, let value else { return nil }
+            func plain(_ s: String) -> String { s.components(separatedBy: .whitespacesAndNewlines).joined().lowercased() }
+            return plain(value).contains(plain(text))
+        }
 
         init(_ element: AXUIElement) {
             var raw: CFArray?

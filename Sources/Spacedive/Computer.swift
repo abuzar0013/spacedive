@@ -8,7 +8,7 @@ final class Computer {
     nonisolated static let eventTag: Int64 = 0x5D1E
 
     private let source = CGEventSource(stateID: .privateState)
-    private var heldButton: CGMouseButton?
+    private var isHoldingMouse = false
     private var heldKeys: [String] = []
 
     private var heldFlags: CGEventFlags {
@@ -19,64 +19,46 @@ final class Computer {
 
     // MARK: Mouse
 
+    /// Glides, so the user can follow it and hover effects get their events.
     func move(to target: CGPoint) async throws {
         let start = Screen.pointer
         let distance = hypot(target.x - start.x, target.y - start.y)
-        let steps = max(1, min(30, Int(distance / 25)))
-        for step in 1...steps {
+        // What is dragged, and what it is dragged over, need some time to notice.
+        let duration = min(0.2, distance / 5000) + (isHoldingMouse ? 0.2 : 0)
+        let began = ProcessInfo.processInfo.systemUptime
+        var progress = 0.0
+        while progress < 1 {
             try Task.checkCancellation()
-            let t = CGFloat(step) / CGFloat(steps)
-            let eased = t * t * (3 - 2 * t)
+            progress = duration > 0 ? min(1, (ProcessInfo.processInfo.systemUptime - began) / duration) : 1
+            let eased = progress * progress * (3 - 2 * progress)
             let point = CGPoint(x: start.x + (target.x - start.x) * eased, y: start.y + (target.y - start.y) * eased)
-            postMouse(heldButton.map(Self.dragType) ?? .mouseMoved, at: point, button: heldButton ?? .left)
-            try await pause(0.012)
+            postMouse(isHoldingMouse ? .leftMouseDragged : .mouseMoved, at: progress < 1 ? point : target, button: .left)
+            if progress < 1 { try await pause(0.008) }
         }
     }
 
-    func click(at point: CGPoint?, button: CGMouseButton = .left, count: Int = 1) async throws {
-        if let point {
-            try await move(to: point)
-            try await pause(0.06)
-        }
-        let position = point ?? Screen.pointer
+    func click(at point: CGPoint, button: CGMouseButton = .left, count: Int = 1) async throws {
         for n in 1...count {
             try Task.checkCancellation()
-            postMouse(Self.downType(button), at: position, button: button, clicks: n)
-            // No cancellation point between down and up: never leave a button stuck.
-            usleep(25_000)
-            postMouse(Self.upType(button), at: position, button: button, clicks: n)
-            try await pause(0.06)
+            postMouse(Self.downType(button), at: point, button: button, clicks: n)
+            await hold(0.025)
+            postMouse(Self.upType(button), at: point, button: button, clicks: n)
+            if n < count { try await pause(0.06) }
         }
     }
 
-    func mouseDown(at point: CGPoint?) async throws {
-        if let point { try await move(to: point) }
-        postMouse(.leftMouseDown, at: point ?? Screen.pointer, button: .left)
-        heldButton = .left
+    func mouseDown(at point: CGPoint) {
+        postMouse(.leftMouseDown, at: point, button: .left)
+        isHoldingMouse = true
     }
 
-    func mouseUp(at point: CGPoint?) async throws {
-        if let point { try await move(to: point) }
-        heldButton = nil
-        postMouse(.leftMouseUp, at: point ?? Screen.pointer, button: .left)
+    func mouseUp(at point: CGPoint) {
+        isHoldingMouse = false
+        postMouse(.leftMouseUp, at: point, button: .left)
     }
 
-    func drag(from start: CGPoint, to end: CGPoint) async throws {
-        try await mouseDown(at: start)
-        do {
-            try await pause(0.15)
-            try await move(to: end)
-            try await pause(0.15)
-        } catch {
-            releaseAll()
-            throw error
-        }
-        try await mouseUp(at: nil)
-    }
-
-    func scroll(at point: CGPoint?, dx: Int, dy: Int) async throws {
-        if let point { try await move(to: point) }
-        let steps = max(1, max(abs(dx), abs(dy)) / 60)
+    func scroll(dx: Int, dy: Int) async throws {
+        let steps = max(1, min(30, max(abs(dx), abs(dy)) / 60))
         var sent = (x: 0, y: 0)
         for step in 1...steps {
             try Task.checkCancellation()
@@ -92,7 +74,6 @@ final class Computer {
 
     private static func downType(_ b: CGMouseButton) -> CGEventType { b == .left ? .leftMouseDown : b == .right ? .rightMouseDown : .otherMouseDown }
     private static func upType(_ b: CGMouseButton) -> CGEventType { b == .left ? .leftMouseUp : b == .right ? .rightMouseUp : .otherMouseUp }
-    private static func dragType(_ b: CGMouseButton) -> CGEventType { b == .left ? .leftMouseDragged : b == .right ? .rightMouseDragged : .otherMouseDragged }
 
     private func postMouse(_ type: CGEventType, at point: CGPoint, button: CGMouseButton, clicks: Int = 1) {
         let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: button)
@@ -106,12 +87,12 @@ final class Computer {
         let combo = try Keys.parse(text)
         for _ in 0..<max(1, min(times, 50)) {
             try Task.checkCancellation()
-            tap(combo)
-            try await pause(0.04)
+            await tap(combo)
+            try await pause(0.02)
         }
     }
 
-    private func tap(_ combo: Keys.Combo) {
+    private func tap(_ combo: Keys.Combo) async {
         var flags = heldFlags
         for name in combo.modifiers {
             flags.insert(Keys.modifiers[name]!.flag)
@@ -119,7 +100,7 @@ final class Computer {
         }
         if let key = combo.key {
             postKey(Keys.codes[key]!, down: true, flags: flags)
-            usleep(15_000)
+            await hold(0.015)
             postKey(Keys.codes[key]!, down: false, flags: flags)
         }
         for name in combo.modifiers.reversed() {
@@ -161,7 +142,7 @@ final class Computer {
                 event?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
                 post(event, flags: stroke?.shift == true ? .maskShift : [])
             }
-            try await pause(0.012)
+            try await pause(0.005)
         }
     }
 
@@ -177,7 +158,7 @@ final class Computer {
         item.setData(Data(), forType: .init("org.nspasteboard.TransientType"))
         board.writeObjects([item])
         let ours = board.changeCount
-        tap(Keys.Combo(modifiers: ["cmd"], key: "v"))
+        await tap(Keys.Combo(modifiers: ["cmd"], key: "v"))
 
         // Give the app time to read it, then put the user's clipboard back,
         // even if this action is cancelled meanwhile.
@@ -193,7 +174,26 @@ final class Computer {
     }
 
     private func postKey(_ code: CGKeyCode, down: Bool, flags: CGEventFlags) {
-        post(CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down), flags: flags)
+        post(CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down), flags: flags.union(Keys.hardwareFlags(for: code)))
+    }
+
+    /// Keys that aren't on the key map: volume, brightness, playback.
+    static let systemKeys: [String: Int] = [
+        "volume_up": 0, "volume_down": 1, "mute": 7, "brightness_up": 2, "brightness_down": 3,
+        "play_pause": 16, "next_track": 17, "previous_track": 18,
+    ]
+
+    func pressSystemKey(_ name: String, times: Int) async throws {
+        guard let key = Self.systemKeys[name] else { throw ActionError("Unknown key \"\(name)\"") }
+        for _ in 0..<max(1, min(times, 16)) {
+            try Task.checkCancellation()
+            for state in [0xA, 0xB] { // down, up
+                let event = NSEvent.otherEvent(with: .systemDefined, location: .zero, modifierFlags: .init(rawValue: UInt(state << 8)),
+                                               timestamp: 0, windowNumber: 0, context: nil, subtype: 8, data1: key << 16 | state << 8, data2: -1)
+                post(event?.cgEvent, flags: CGEventFlags(rawValue: UInt64(state << 8)))
+            }
+            try await pause(0.06)
+        }
     }
 
     private func post(_ event: CGEvent?, flags: CGEventFlags) {
@@ -204,18 +204,62 @@ final class Computer {
 
     /// Lets go of anything still held, so a stopped task can't leave Cmd or the mouse stuck.
     func releaseAll() {
-        if let button = heldButton {
-            heldButton = nil
-            postMouse(Self.upType(button), at: Screen.pointer, button: button)
-        }
+        if isHoldingMouse { mouseUp(at: Screen.pointer) }
         while let name = heldKeys.popLast() { postKey(Self.code(name), down: false, flags: heldFlags) }
+    }
+
+    // MARK: Desktop
+
+    /// Goes to the desktop from anywhere and moves what covers it out of the way. Returns what
+    /// is still in front of it.
+    func showDesktop() async throws -> [String] {
+        let display = CGDisplayBounds(Screen.displayUnderPointer())
+        // Hiding the front app can hand over to a full screen one, in another Space.
+        for _ in 0..<2 {
+            try await goToDesktopSpace(on: display)
+            let covering = Desktop.appsInFront(on: display)
+            if covering.isEmpty { break }
+            for app in covering {
+                // Finder draws the desktop itself, so only its windows may go.
+                if app == Desktop.finder { UIElements.minimizeWindows(pid: app.processIdentifier) } else { app.hide() }
+            }
+            for _ in 0..<6 where !Desktop.appsInFront(on: display).isEmpty { try await pause(0.1) }
+        }
+        guard Desktop.isShowing(on: display) else { throw ActionError("Another Space came back to the front. Try once more.") }
+        return Desktop.appsInFront(on: display).compactMap(\.localizedName)
+    }
+
+    /// A full screen app has a Space of its own, where there is no desktop. Walks left and then
+    /// right, because macOS has no shortcut that goes to it directly.
+    private func goToDesktopSpace(on display: CGRect) async throws {
+        var direction = "left"
+        for _ in 0..<24 {
+            if Desktop.isShowing(on: display) { return }
+            let before = Desktop.windowNumbers()
+            try await press("ctrl+" + direction)
+            var moved = false
+            for _ in 0..<12 where !moved {
+                try await pause(0.1)
+                moved = Desktop.windowNumbers() != before
+            }
+            if moved {
+                try await pause(0.5) // the slide
+            } else if direction == "left" {
+                direction = "right"
+            } else {
+                break
+            }
+        }
+        guard !Desktop.isShowing(on: display) else { return }
+        throw ActionError("Couldn't get to the desktop. Leave full screen with ctrl+cmd+f and try again.")
     }
 
     // MARK: Apps and links
 
     func openURL(_ text: String) throws -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let full = trimmed.contains("://") ? trimmed : "https://" + trimmed
+        let hasScheme = trimmed.range(of: "^[A-Za-z][A-Za-z0-9+.-]*://", options: .regularExpression) != nil
+        let full = hasScheme ? trimmed : "https://" + trimmed
         guard let url = URL(string: full), let scheme = url.scheme?.lowercased(),
               ["http", "https"].contains(scheme), url.host?.isEmpty == false
         else { throw ActionError("Only http and https links can be opened") }
@@ -231,9 +275,11 @@ final class Computer {
         return "Opened \(url.deletingPathExtension().lastPathComponent)"
     }
 
-    /// Exact name first, then the shortest installed name containing it ("chrome" finds Google Chrome).
+    /// Exact name first, then the shortest installed name containing it ("chrome" finds Google
+    /// Chrome). Spaces don't count, because speech turns WhatsApp into "Whats App".
     static func findApp(_ name: String) -> URL? {
-        let wanted = name.lowercased().replacingOccurrences(of: ".app", with: "").trimmingCharacters(in: .whitespaces)
+        func plain(_ name: String) -> String { name.lowercased().filter { $0.isLetter || $0.isNumber } }
+        let wanted = plain(name.replacingOccurrences(of: ".app", with: ""))
         guard !wanted.isEmpty else { return nil }
         let folders = ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities",
                        "/System/Library/CoreServices", "/System/Volumes/Preboot/Cryptexes/App/System/Applications",
@@ -241,7 +287,7 @@ final class Computer {
         let apps = folders.flatMap { folder in
             (try? FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: folder), includingPropertiesForKeys: nil)) ?? []
         }.filter { $0.pathExtension == "app" }
-        func title(_ url: URL) -> String { url.deletingPathExtension().lastPathComponent.lowercased() }
+        func title(_ url: URL) -> String { plain(url.deletingPathExtension().lastPathComponent) }
         return apps.first { title($0) == wanted }
             ?? apps.filter { title($0).contains(wanted) }.min { title($0).count < title($1).count }
     }
@@ -249,4 +295,8 @@ final class Computer {
     func pause(_ seconds: Double) async throws {
         try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
     }
+
+    /// Between down and up. When the task is stopped this only gets shorter, so the up always
+    /// follows and nothing is left stuck.
+    private func hold(_ seconds: Double) async { try? await pause(seconds) }
 }
