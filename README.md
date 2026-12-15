@@ -1,20 +1,105 @@
-# Spacedive
+<p align="center"><img src="docs/icon.png" width="128" alt="Spacedive app icon"></p>
 
-A voice agent for macOS. Talk to it and it works the Mac for you: clicks, types, scrolls, opens apps and sites. It runs on the Gemini Live API (`gemini-4-live`) with your own key.
+<h1 align="center">Spacedive</h1>
 
-## Run
+<p align="center"><b>Control your Mac by voice. An open-source alternative to OpenAI Skydive.</b></p>
 
-Needs macOS 14+ and the Xcode command line tools.
+Spacedive is a real-time AI voice agent for macOS. Tell it what you want and it does it on your screen: it clicks, types, scrolls, drags, opens apps and websites, and talks back while it works. It is a native Swift app that does computer use over the [Gemini Live API](https://ai.google.dev/gemini-api/docs/live) (`gemini-4-live`) with your own API key.
+
+- **Talk or type.** Speech in and out, in the language you speak, or a text box over any app.
+- **Works across Mac apps.** It sees the screen, and macOS Accessibility tells it exactly where the buttons and fields are.
+- **You stay in charge.** Move the mouse or press Esc and it stops.
+- **Yours.** No account with us and no server in between. The key stays in your Keychain.
+
+[**Download for Mac**](https://github.com/abuzar0013/spacedive/releases/latest) · [Build from source](#build-from-source) · [Compared with Skydive](#spacedive-and-openai-skydive)
+
+## Try saying
+
+- "Open YouTube and play some lofi."
+- "Find the cheapest direct flight from Delhi to Mumbai on Friday."
+- "Message Rahul on LinkedIn that I'm running late."
+- "Take a cropped screenshot of the photo on the left."
+- "Where is the export button?"
+- "Go to the desktop and turn the volume down."
+
+## Download
+
+Needs macOS 14 or later, on Apple Silicon or Intel.
+
+1. Get the `.dmg` from the [latest release](https://github.com/abuzar0013/spacedive/releases/latest), open it and drag Spacedive onto Applications.
+2. Open Spacedive. macOS blocks it the first time, because the app isn't notarized by Apple.
+3. Go to **System Settings > Privacy & Security**, scroll down and click **Open Anyway**. On macOS 14, Control-click the app and choose **Open** instead.
+
+If you would rather not run a build you didn't make, [build it yourself](#build-from-source).
+
+Then follow [First launch](#first-launch).
+
+## Build from source
+
+You need macOS 14 or later and Apple's command line tools with Swift 6 (tested with 6.1). Xcode itself isn't needed, and there are no other dependencies.
+
+1. Fork this repository on GitHub, then clone your fork:
+
+   ```sh
+   git clone https://github.com/YOUR-NAME/spacedive.git
+   cd spacedive
+   ```
+
+2. Install the command line tools, if you don't have them:
+
+   ```sh
+   xcode-select --install
+   ```
+
+3. Create a certificate to sign your builds with. Do this once:
+
+   ```sh
+   ./scripts/make-signing-cert.sh
+   ```
+
+   It stays in your own keychain. Without it the app still works, but every build counts as a new app and macOS asks for its permissions again. If macOS asks whether `codesign` may use the key, choose **Always Allow**.
+
+4. Build, install and open it:
+
+   ```sh
+   ./scripts/build.sh
+   open /Applications/Spacedive.app
+   ```
+
+After a change, run step 4 again. It quits a running Spacedive and replaces it. There is no `.env` or config file to fill in: the app asks for the API key itself.
+
+### Tests
 
 ```sh
-./scripts/make-signing-cert.sh   # once, so macOS keeps permissions between builds
-./scripts/build.sh               # installs /Applications/Spacedive.app
-open /Applications/Spacedive.app
+swift test
 ```
 
-The first launch asks for a Gemini API key, then for Microphone, Accessibility and Screen Recording. After that there is only a pointer next to your own and an icon in the menu bar.
+Tests that need Screen Recording or Accessibility are skipped when your terminal doesn't have that permission. One test goes online to check that Gemini rejects a made-up key.
 
-Without the certificate the app still works, but every build counts as a new app and macOS asks for its permissions again.
+### Publishing your own version
+
+Change the bundle identifier `com.spacedive.app` in `scripts/Info.plist`, `Agent.swift` and `Settings.swift`, so your app doesn't share permissions and the saved key with this one. To pack a disk image for Apple Silicon and Intel:
+
+```sh
+./scripts/make-dmg.sh   # writes dist/Spacedive-<version>.dmg
+```
+
+The version comes from `scripts/Info.plist`.
+
+## First launch
+
+Spacedive first asks for a Gemini API key. Create one in [Google AI Studio](https://aistudio.google.com/apikey). Calls are billed to that key by Google, and since every step sends a new screenshot, long tasks cost more than short ones.
+
+Then it needs these permissions:
+
+| Permission | What for |
+| --- | --- |
+| Microphone | Hearing you |
+| Accessibility | Clicking, typing and reading the controls on screen |
+| Screen Recording | Seeing the screen |
+| Speech Recognition | Only if you switch on "Hey Juno" |
+
+After that there is a pointer next to your own and an icon in the menu bar.
 
 ## Use
 
@@ -31,11 +116,40 @@ The assistant is called Juno. Opening the app starts a call with it.
 - **Desktop:** "go to the desktop" works from full screen apps too. It hides the windows in front and closes nothing.
 - **Language:** it starts in English and follows the language you speak.
 
+## Spacedive and OpenAI Skydive
+
+[Skydive](https://openai.com/index/meet-skydive/) is OpenAI's voice-driven computer use for the Mac, launched on December 14, 2026. Spacedive has the same idea and is built independently, on a different model.
+
+| | Spacedive | OpenAI Skydive |
+| --- | --- | --- |
+| What it is | Open-source Mac app | A feature of the ChatGPT app for Mac |
+| Model | Gemini Live (`gemini-4-live`) | GPT-6.1 Terra |
+| Access | Any Gemini API key that can use the model, billed by use | ChatGPT Pro and Business Premium at launch, not for Pro in the EEA, UK and Switzerland |
+| Sees the screen as | A screenshot and the list of controls after each step | Live video of the desktop |
+| Before sending or deleting | Asks for a yes, as an instruction to the model | Pauses |
+| Takes over from it | Moving the mouse, or Esc | Moving the mouse, a stop button, or Esc twice |
+
+The Skydive column is from launch coverage by [The Next Web](https://thenextweb.com/news/openai-skydive-chatgpt-mac-computer-use-voice) and [VentureBeat](https://venturebeat.com/orchestration/openai-unveils-skydive-a-persistent-audio-visual-agent-that-controls-your-entire-computer-by-voice-in-near-realtime). The two haven't been compared for speed or accuracy.
+
+Spacedive is not affiliated with, or endorsed by, OpenAI or Google.
+
 ## What leaves the Mac
 
 During a call the microphone is checked on the Mac and audio goes to Gemini only when there is sound, plus a tenth of a second every minute to keep the connection open. Screenshots are sent when someone starts speaking, when the screen changes while they speak, and after each action, along with the names of the controls on screen.
 
 While disconnected nothing is sent, and the mic is off unless "Hey Juno" is switched on. The name is recognized on the Mac, and once it is heard, at most the last three seconds before it go along. The API key is stored in the Keychain.
+
+## Questions
+
+**Do I need a ChatGPT subscription?** No, only a Gemini API key.
+
+**Can it use GPT, Claude or a local model?** Not today. It is written for the Gemini Live API; `LiveClient.swift` is the place to start.
+
+**Does it run on Windows or Linux?** No, it is built on macOS frameworks.
+
+**It can't click or see the screen, though the permission is on.** Switch Spacedive off and on again under System Settings > Privacy & Security, in Accessibility or Screen Recording, then reopen the app. This happens when another build was installed over it.
+
+**Is it safe to leave alone?** Watch it. It controls the real mouse and keyboard, and like any AI agent it makes mistakes.
 
 ## Code
 
@@ -53,8 +167,6 @@ While disconnected nothing is sent, and the mic is off unless "Hey Juno" is swit
 | `Overlay.swift`, `Panel.swift`, `Windows.swift` | Pointer and captions, menu bar panel, setup |
 | `Brand.swift`, `scripts/make-icon.swift` | Pointer shape, colors, app icon |
 | `Prompt.swift` | System instruction |
-
-`swift test` runs the tests. One of them checks that the real endpoint rejects a fake key.
 
 ## Learned from testing against `gemini-4-live`
 
